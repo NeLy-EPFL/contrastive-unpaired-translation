@@ -550,7 +550,7 @@ class PatchSampleF(nn.Module):
         init_net(self, self.init_type, self.init_gain, self.gpu_ids)
         self.mlp_init = True
 
-    def forward(self, feats, num_patches=64, patch_ids=None):
+    def forward(self, feats, num_patches=64, patch_ids=None, sample_weights=None):
         return_ids = []
         return_feats = []
         if self.use_mlp and not self.mlp_init:
@@ -561,6 +561,15 @@ class PatchSampleF(nn.Module):
             if num_patches > 0:
                 if patch_ids is not None:
                     patch_id = patch_ids[feat_id]
+                elif sample_weights is not None and sample_weights[feat_id] is not None:
+                    # Foreground-biased sampling: draw patch ids without
+                    # replacement according to the per-location weights (all
+                    # positive, so replace=False is always satisfiable).
+                    n_total = feat_reshape.shape[1]
+                    n_sample = int(min(num_patches, n_total))
+                    patch_id = np.random.choice(
+                        n_total, size=n_sample, replace=False, p=sample_weights[feat_id]
+                    )
                 else:
                     # torch.randperm produces cudaErrorIllegalAddress for newer versions of PyTorch. https://github.com/taesungp/contrastive-unpaired-translation/issues/83
                     #patch_id = torch.randperm(feat_reshape.shape[1], device=feats[0].device)

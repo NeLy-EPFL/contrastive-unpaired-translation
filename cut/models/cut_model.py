@@ -187,6 +187,12 @@ class CUTModel(BaseModel):
             self.real_A_mask = input['A_mask'].to(self.device)
         else:
             self.real_A_mask = None
+        # Foreground mask for real_B (1 = fly). Present when --paired_crop or
+        # --discriminator_foreground_weight is used and a <phase>B_mask/ exists.
+        if 'B_mask' in input:
+            self.real_B_mask = input['B_mask'].to(self.device)
+        else:
+            self.real_B_mask = None
 
     def get_current_visuals(self):
         """Return visuals for display; show real_A by its image slot only.
@@ -234,16 +240,75 @@ class CUTModel(BaseModel):
         if self.opt.nce_idt:
             self.idt_B = self.fake[self.real_A.size(0):]
 
+    def _foreground_weighted_gan_loss(
+        self, prediction, target_is_real, foreground_mask, background_weight
+    ):
+        """GAN loss weighting each PatchGAN patch score by foreground overlap.
+
+        background_weight in (0, 1] is the weight for pure-background patches;
+        1.0 reduces to the standard mean. Falls back to the unweighted criterion
+        for gan modes other than lsgan/vanilla, or when no mask is available.
+        """
+        if foreground_mask is None or self.opt.gan_mode not in ('lsgan', 'vanilla'):
+            return self.criterionGAN(prediction, target_is_real).mean()
+        target = self.criterionGAN.get_target_tensor(prediction, target_is_real)
+        if self.opt.gan_mode == 'lsgan':
+            elementwise = (prediction - target) ** 2
+        else:  # vanilla
+            elementwise = F.binary_cross_entropy_with_logits(
+                prediction, target, reduction='none'
+            )
+        # Foreground *fraction* of each patch's receptive region (area pooling),
+        # then weight = background_weight on background, 1 on fly.
+        foreground = F.interpolate(
+            foreground_mask, size=prediction.shape[-2:], mode='area'
+        )
+        weight = background_weight + (1.0 - background_weight) * foreground
+        return (elementwise * weight).sum() / (weight.sum() + 1e-8)
+
+    def _nce_sample_weights(self, feats, foreground_mask, background_weight):
+        """Per-layer flattened PatchNCE sampling weights (foreground-biased).
+
+        netF shares patch ids across the batch, so the mask is averaged over the
+        batch. weight = background_weight on background, 1 on fly; returned as a
+        list of 1-D numpy arrays (one per feature layer, length H*W, normalized),
+        matching netF's feat.permute(0,2,3,1).flatten(1,2) ordering.
+        """
+        weights = []
+        for feat in feats:
+            height, width = feat.shape[2], feat.shape[3]
+            foreground = F.interpolate(
+                foreground_mask, size=(height, width), mode='area'
+            )
+            foreground = foreground.mean(dim=0).reshape(-1)  # (H*W,)
+            weight = background_weight + (1.0 - background_weight) * foreground
+            weight = weight.detach().cpu().numpy().astype('float64')
+            total = weight.sum()
+            weights.append(weight / total if total > 0 else None)
+        return weights
+
     def compute_D_loss(self):
         """Calculate GAN loss for the discriminator"""
         fake = self.fake_B.detach()
         # Fake; stop backprop to the generator by detaching fake_B
         pred_fake = self.netD(fake)
-        self.loss_D_fake = self.criterionGAN(pred_fake, False).mean()
-        # Real
         self.pred_real = self.netD(self.real_B)
-        loss_D_real = self.criterionGAN(self.pred_real, True)
-        self.loss_D_real = loss_D_real.mean()
+
+        discriminator_foreground_weight = getattr(
+            self.opt, 'discriminator_foreground_weight', 1.0
+        )
+        if discriminator_foreground_weight < 1.0:
+            # fake_B is the translation of real_A -> weight by the A mask; real_B
+            # -> weight by the B mask.
+            self.loss_D_fake = self._foreground_weighted_gan_loss(
+                pred_fake, False, self.real_A_mask, discriminator_foreground_weight
+            )
+            self.loss_D_real = self._foreground_weighted_gan_loss(
+                self.pred_real, True, self.real_B_mask, discriminator_foreground_weight
+            )
+        else:
+            self.loss_D_fake = self.criterionGAN(pred_fake, False).mean()
+            self.loss_D_real = self.criterionGAN(self.pred_real, True).mean()
 
         # combine loss and calculate gradients
         self.loss_D = (self.loss_D_fake + self.loss_D_real) * 0.5
@@ -255,7 +320,16 @@ class CUTModel(BaseModel):
         # First, G(A) should fake the discriminator
         if self.opt.lambda_GAN > 0.0:
             pred_fake = self.netD(fake)
-            self.loss_G_GAN = self.criterionGAN(pred_fake, True).mean() * self.opt.lambda_GAN
+            discriminator_foreground_weight = getattr(
+                self.opt, 'discriminator_foreground_weight', 1.0
+            )
+            if discriminator_foreground_weight < 1.0:
+                gan_loss = self._foreground_weighted_gan_loss(
+                    pred_fake, True, self.real_A_mask, discriminator_foreground_weight
+                )
+            else:
+                gan_loss = self.criterionGAN(pred_fake, True).mean()
+            self.loss_G_GAN = gan_loss * self.opt.lambda_GAN
         else:
             self.loss_G_GAN = 0.0
 
@@ -269,7 +343,9 @@ class CUTModel(BaseModel):
                 fake_B_in = torch.cat([self.fake_B, priors_for_fake], dim=1)
             else:
                 fake_B_in = self.fake_B
-            self.loss_NCE = self.calculate_NCE_loss(self.real_A, fake_B_in)
+            self.loss_NCE = self.calculate_NCE_loss(
+                self.real_A, fake_B_in, foreground_mask=self.real_A_mask
+            )
         else:
             self.loss_NCE, self.loss_NCE_bd = 0.0, 0.0
 
@@ -301,7 +377,7 @@ class CUTModel(BaseModel):
 
         return self.loss_G
 
-    def calculate_NCE_loss(self, src, tgt):
+    def calculate_NCE_loss(self, src, tgt, foreground_mask=None):
         n_layers = len(self.nce_layers)
         feat_q = self.netG(tgt, self.nce_layers, encode_only=True)
 
@@ -309,7 +385,20 @@ class CUTModel(BaseModel):
             feat_q = [torch.flip(fq, [3]) for fq in feat_q]
 
         feat_k = self.netG(src, self.nce_layers, encode_only=True)
-        feat_k_pool, sample_ids = self.netF(feat_k, self.opt.num_patches, None)
+
+        # Foreground-biased patch sampling (--nce_foreground_weight < 1): bias
+        # the shared sample ids toward the fly. Computed from feat_k (the src
+        # features), whose mask is foreground_mask.
+        nce_foreground_weight = getattr(self.opt, 'nce_foreground_weight', 1.0)
+        sample_weights = None
+        if nce_foreground_weight < 1.0 and foreground_mask is not None:
+            sample_weights = self._nce_sample_weights(
+                feat_k, foreground_mask, nce_foreground_weight
+            )
+
+        feat_k_pool, sample_ids = self.netF(
+            feat_k, self.opt.num_patches, None, sample_weights
+        )
         feat_q_pool, _ = self.netF(feat_q, self.opt.num_patches, sample_ids)
 
         total_nce_loss = 0.0

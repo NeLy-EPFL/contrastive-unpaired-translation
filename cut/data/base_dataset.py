@@ -374,6 +374,36 @@ def compute_center_crop_pos(img_size, crop_size, max_offset=0):
     return (base_x + dx, base_y + dy)
 
 
+def compute_paired_crop_pos(mask_pil, target_center, crop_size):
+    """Top-left crop position centered on the mask foreground nearest a target.
+
+    Used to pair the domain-B crop with the domain-A crop: given the A crop's
+    center (target_center = (x, y)), place the B crop on the B foreground pixel
+    closest to that same location, so both crops land on comparable body regions
+    (both flies are aligned and centered). The center is clamped so the crop
+    stays in bounds; falls back to a centered crop when the mask is empty.
+    """
+    mask = np.asarray(mask_pil.convert("L"), dtype=np.float32)
+    height, width = mask.shape
+    half = crop_size // 2
+    x_low, x_high = half, width - (crop_size - half)
+    y_low, y_high = half, height - (crop_size - half)
+    if x_high <= x_low or y_high <= y_low:
+        return (max(0, (width - crop_size) // 2), max(0, (height - crop_size) // 2))
+
+    foreground_ys, foreground_xs = np.nonzero(mask > 127)
+    if foreground_ys.size == 0:
+        return compute_center_crop_pos((width, height), crop_size)
+
+    target_x, target_y = target_center
+    nearest = np.argmin(
+        (foreground_xs - target_x) ** 2 + (foreground_ys - target_y) ** 2
+    )
+    center_x = int(np.clip(foreground_xs[nearest], x_low, x_high - 1))
+    center_y = int(np.clip(foreground_ys[nearest], y_low, y_high - 1))
+    return (center_x - half, center_y - half)
+
+
 def __flip(img, flip):
     if flip:
         return img.transpose(Image.FLIP_LEFT_RIGHT)

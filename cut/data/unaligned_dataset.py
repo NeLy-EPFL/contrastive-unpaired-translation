@@ -1,5 +1,5 @@
 import os.path
-from cut.data.base_dataset import BaseDataset, get_transform, compute_foreground_crop_pos, compute_center_crop_pos, curriculum_full_image_probability
+from cut.data.base_dataset import BaseDataset, get_transform, compute_foreground_crop_pos, compute_center_crop_pos, compute_paired_crop_pos, curriculum_full_image_probability
 from cut.data.image_folder import make_dataset
 from PIL import Image
 import random
@@ -50,6 +50,13 @@ class UnalignedDataset(BaseDataset):
         self.has_mask_A = os.path.isdir(self.dir_A_mask)
         if self.has_mask_A:
             print(f"Found domain-A mask directory: {self.dir_A_mask}")
+
+        # Optional domain-B silhouette masks, used by --paired_crop and the
+        # discriminator foreground weighting (real_B side).
+        self.dir_B_mask = self.dir_B + "_mask"
+        self.has_mask_B = os.path.isdir(self.dir_B_mask)
+        if self.has_mask_B:
+            print(f"Found domain-B mask directory: {self.dir_B_mask}")
 
     def __getitem__(self, index):
         """Return a data point and its metadata information.
@@ -154,9 +161,33 @@ class UnalignedDataset(BaseDataset):
         crop_pos_A = compute_foreground_crop_pos(
             A_mask_pil, crop_size, getattr(self.opt, 'foreground_periphery_power', 1.0)
         )
-        crop_pos_B = compute_center_crop_pos(
-            B_img.size, crop_size, getattr(self.opt, 'center_patch_offset', 0)
+        # Domain-B crop position. Load the B mask only when it is needed
+        # (--paired_crop or discriminator foreground weighting). With
+        # --paired_crop, place the B crop on the B foreground nearest the A crop
+        # center so both crops land on comparable body regions; otherwise center.
+        paired_crop = getattr(self.opt, 'paired_crop', False)
+        need_b_mask = self.has_mask_B and (
+            paired_crop
+            or getattr(self.opt, 'discriminator_foreground_weight', 1.0) < 1.0
         )
+        B_mask_pil = None
+        if need_b_mask:
+            b_mask_path = os.path.join(
+                self.dir_B_mask, os.path.splitext(os.path.basename(B_path))[0] + ".png"
+            )
+            if os.path.isfile(b_mask_path):
+                B_mask_pil = Image.open(b_mask_path).convert("L")
+
+        if paired_crop and B_mask_pil is not None:
+            target_center = (
+                crop_pos_A[0] + crop_size // 2,
+                crop_pos_A[1] + crop_size // 2,
+            )
+            crop_pos_B = compute_paired_crop_pos(B_mask_pil, target_center, crop_size)
+        else:
+            crop_pos_B = compute_center_crop_pos(
+                B_img.size, crop_size, getattr(self.opt, 'center_patch_offset', 0)
+            )
 
         flip_A = (not self.opt.no_flip) and (random.random() < 0.5)
         flip_B = (not self.opt.no_flip) and (random.random() < 0.5)
@@ -168,16 +199,24 @@ class UnalignedDataset(BaseDataset):
 
         result = {'A': A, 'B': B, 'A_paths': A_path, 'B_paths': B_path}
 
-        mask_transform = get_transform(
+        a_mask_transform = get_transform(
             crop_opt,
             params={'crop_pos': crop_pos_A, 'flip': flip_A},
             method=Image.NEAREST,
             convert=False,
         )
-        A_mask_pil = mask_transform(A_mask_pil)
-        A_mask = TF.to_tensor(A_mask_pil)
-        A_mask = (A_mask > 0.5).float()
-        result["A_mask"] = A_mask
+        A_mask = TF.to_tensor(a_mask_transform(A_mask_pil))
+        result["A_mask"] = (A_mask > 0.5).float()
+
+        if B_mask_pil is not None:
+            b_mask_transform = get_transform(
+                crop_opt,
+                params={'crop_pos': crop_pos_B, 'flip': flip_B},
+                method=Image.NEAREST,
+                convert=False,
+            )
+            B_mask = TF.to_tensor(b_mask_transform(B_mask_pil))
+            result["B_mask"] = (B_mask > 0.5).float()
         return result
 
     def __len__(self):
