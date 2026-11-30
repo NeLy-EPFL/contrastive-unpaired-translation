@@ -111,7 +111,8 @@ def get_transform(opt, params=None, grayscale=False, method=Image.BICUBIC, conve
         pass
     elif 'random_center_patch' in opt.preprocess:
         distribution = getattr(opt, 'center_patch_distribution', 'uniform')
-        transform_list.append(transforms.Lambda(lambda img: __random_center_patch(img, opt.crop_size, opt.center_patch_offset, method, distribution=distribution)))
+        full_image_prob = getattr(opt, '_random_center_patch_full_image_prob', 0.5)
+        transform_list.append(transforms.Lambda(lambda img: __random_center_patch(img, opt.crop_size, opt.center_patch_offset, method, distribution=distribution, full_image_prob=full_image_prob)))
     elif 'center_patch' in opt.preprocess:
         distribution = getattr(opt, 'center_patch_distribution', 'uniform')
         transform_list.append(transforms.Lambda(lambda img: __center_patch(img, opt.crop_size, opt.center_patch_offset, distribution=distribution)))
@@ -255,12 +256,123 @@ def __center_patch(img, size, max_offset=50, distribution='uniform'):
     gridy += dy
     return img.crop((gridx, gridy, gridx + size, gridy + size))
 
-def __random_center_patch(img, size, max_offset=50, method=Image.BICUBIC, distribution='uniform'):
-    if random.random() < 0.5:
-        return __center_patch(img, size, max_offset, distribution=distribution)
-    else:
-        # just resize
+def curriculum_full_image_probability(
+    epoch, start_prob, end_prob, decay_epochs, decay_type='cosine'
+):
+    """Probability of the whole-frame (resize) branch of random_center_patch.
+
+    Implements the standard curriculum for field-of-view random tiles: start
+    with mostly whole-frame views (easy -- the model first learns the global
+    style of the whole fly) and smoothly decay toward mostly zoomed-in native
+    crops (hard -- fine body-part texture), settling at a nonzero floor that is
+    kept as a global-consistency regularizer.
+
+    epoch is 1-indexed. The probability goes from start_prob at epoch 1 to
+    end_prob at decay_epochs and stays at end_prob afterwards. decay_type is
+    'cosine' (smooth ease-out) or 'linear'. decay_epochs <= 0 disables the decay
+    (constant start_prob).
+    """
+    if decay_epochs is None or decay_epochs <= 0:
+        return start_prob
+    progress = (epoch - 1) / float(decay_epochs)
+    progress = min(1.0, max(0.0, progress))
+    if decay_type == 'linear':
+        remaining = 1.0 - progress
+    else:  # cosine ease-out
+        remaining = 0.5 * (1.0 + np.cos(np.pi * progress))
+    return end_prob + (start_prob - end_prob) * remaining
+
+
+def __random_center_patch(img, size, max_offset=50, method=Image.BICUBIC,
+                          distribution='uniform', full_image_prob=0.5):
+    """With probability full_image_prob, resize the whole frame to `size`
+    (global, easy view); otherwise take a native-scale center patch (zoomed,
+    fine-texture view). full_image_prob is set per epoch by the curriculum
+    schedule; the 0.5 default preserves the original flat 50/50 behaviour.
+    """
+    if random.random() < full_image_prob:
+        # whole frame resized down -- global view
         return transforms.Resize((size, size), method)(img)
+    # native-scale zoomed crop -- fine-texture view
+    return __center_patch(img, size, max_offset, distribution=distribution)
+
+
+def compute_foreground_crop_pos(mask_pil, crop_size, periphery_power=1.0):
+    """Sample a top-left crop position (x0, y0) biased toward the foreground.
+
+    The crop center is drawn from a probability map
+
+        P(center) proportional to  foreground(center) * (1 + d_normalized)^periphery_power
+
+    where d_normalized is the center's distance from the foreground centroid,
+    normalized to [0, 1]. periphery_power > 0 up-weights the periphery so thin
+    peripheral structures (leg tips) are not under-represented relative to the
+    bulky central body; periphery_power == 0 gives a flat foreground bias.
+
+    Only centers whose crop_size window stays fully in-bounds are considered.
+    Falls back to a centered / uniform in-bounds position when the mask has no
+    usable foreground. Returns an (x0, y0) top-left corner for use as the
+    'crop_pos' param of get_transform with a 'crop' preprocess.
+    """
+    mask = np.asarray(mask_pil.convert("L"), dtype=np.float32)
+    height, width = mask.shape
+    foreground = (mask > 127).astype(np.float32)
+
+    half = crop_size // 2
+    # Valid band of crop *centers* that keep the window fully in-bounds.
+    y_low, y_high = half, height - (crop_size - half)
+    x_low, x_high = half, width - (crop_size - half)
+    if y_high <= y_low or x_high <= x_low:
+        # Image smaller than the crop along some axis: center as best we can.
+        return (max(0, (width - crop_size) // 2), max(0, (height - crop_size) // 2))
+
+    valid_foreground = foreground[y_low:y_high, x_low:x_high]
+    if valid_foreground.sum() == 0:
+        # No foreground where a legal crop can be centered: uniform fallback.
+        center_y = random.randint(y_low, y_high - 1)
+        center_x = random.randint(x_low, x_high - 1)
+        return (center_x - half, center_y - half)
+
+    foreground_ys, foreground_xs = np.nonzero(foreground)
+    centroid_y = foreground_ys.mean()
+    centroid_x = foreground_xs.mean()
+    grid_y, grid_x = np.mgrid[y_low:y_high, x_low:x_high]
+    distance = np.sqrt((grid_y - centroid_y) ** 2 + (grid_x - centroid_x) ** 2)
+    distance /= distance.max() + 1e-6
+
+    weights = valid_foreground * (1.0 + distance) ** periphery_power
+    flat_weights = weights.ravel()
+    total_weight = flat_weights.sum()
+    if total_weight <= 0:
+        center_y = random.randint(y_low, y_high - 1)
+        center_x = random.randint(x_low, x_high - 1)
+        return (center_x - half, center_y - half)
+
+    chosen = np.random.choice(flat_weights.size, p=flat_weights / total_weight)
+    band_width = weights.shape[1]
+    center_y = y_low + chosen // band_width
+    center_x = x_low + chosen % band_width
+    return (int(center_x - half), int(center_y - half))
+
+
+def compute_center_crop_pos(img_size, crop_size, max_offset=0):
+    """Top-left crop position for a centered crop with an optional random offset.
+
+    Used for the maskless domain (B), whose subject is already frame-centered,
+    so that B crops mirror the foreground-centered distribution of A crops
+    instead of being uniform random -- keeping the two crop distributions
+    comparable (they should differ in style, not in framing).
+    """
+    width, height = img_size
+    base_x = max(0, (width - crop_size) // 2)
+    base_y = max(0, (height - crop_size) // 2)
+    x_max_shift = max(0, width - crop_size) - base_x
+    y_max_shift = max(0, height - crop_size) - base_y
+    offset = int(max(0, max_offset))
+    dx = random.randint(max(-offset, -base_x), min(offset, x_max_shift)) if base_x + x_max_shift > 0 else 0
+    dy = random.randint(max(-offset, -base_y), min(offset, y_max_shift)) if base_y + y_max_shift > 0 else 0
+    return (base_x + dx, base_y + dy)
+
 
 def __flip(img, flip):
     if flip:

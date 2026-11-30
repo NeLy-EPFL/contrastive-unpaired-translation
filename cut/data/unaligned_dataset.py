@@ -1,5 +1,5 @@
 import os.path
-from cut.data.base_dataset import BaseDataset, get_transform
+from cut.data.base_dataset import BaseDataset, get_transform, compute_foreground_crop_pos, compute_center_crop_pos, curriculum_full_image_probability
 from cut.data.image_folder import make_dataset
 from PIL import Image
 import random
@@ -42,7 +42,11 @@ class UnalignedDataset(BaseDataset):
         # Optional silhouette masks for domain A, used by the edge loss in
         # cut_model.py when --lambda_edge > 0. Same basename as the image,
         # extension is .png to preserve binary values losslessly.
-        self.dir_A_mask = self.dir_A + "_mask"
+        a_mask_dirname = getattr(opt, "a_mask_dirname", None)
+        if a_mask_dirname:
+            self.dir_A_mask = os.path.join(opt.dataroot, a_mask_dirname)
+        else:
+            self.dir_A_mask = self.dir_A + "_mask"
         self.has_mask_A = os.path.isdir(self.dir_A_mask)
         if self.has_mask_A:
             print(f"Found domain-A mask directory: {self.dir_A_mask}")
@@ -74,6 +78,35 @@ class UnalignedDataset(BaseDataset):
         is_finetuning = self.opt.isTrain and self.current_epoch > self.opt.n_epochs
         finetune_load_size = self.opt.finetune_load_size if self.opt.finetune_load_size is not None else self.opt.crop_size
         modified_opt = util.copyconf(self.opt, load_size=finetune_load_size if is_finetuning else self.opt.load_size)
+
+        # Curriculum for random_center_patch (the standard for field-of-view
+        # random tiles): decay the whole-frame (resize) probability from
+        # start -> end over the schedule, so the model learns the global style
+        # first and specialises to zoomed crops later.
+        if 'random_center_patch' in getattr(self.opt, 'preprocess', ''):
+            decay_epochs = getattr(self.opt, 'curriculum_full_image_decay_epochs', 0)
+            if decay_epochs <= 0:
+                decay_epochs = self.opt.n_epochs
+            modified_opt._random_center_patch_full_image_prob = curriculum_full_image_probability(
+                self.current_epoch,
+                getattr(self.opt, 'curriculum_full_image_start_prob', 0.5),
+                getattr(self.opt, 'curriculum_full_image_end_prob', 0.15),
+                decay_epochs,
+                getattr(self.opt, 'curriculum_decay_type', 'cosine'),
+            )
+
+        # Foreground-biased crop path (--foreground_crop): the A crop position is
+        # drawn from the A silhouette mask instead of uniformly. Activates only
+        # once current_epoch >= foreground_crop_start_epoch, so a full-image
+        # curriculum (via the standard --preprocess) can run first.
+        foreground_active = (
+            getattr(self.opt, 'foreground_crop', False)
+            and self.has_mask_A
+            and self.current_epoch >= getattr(self.opt, 'foreground_crop_start_epoch', 0)
+        )
+        if foreground_active:
+            return self._getitem_foreground_crop(A_path, B_path, A_img, B_img)
+
         transform = get_transform(modified_opt)
 
         # Snapshot RNG state so the optional A mask receives the exact same
@@ -100,6 +133,51 @@ class UnalignedDataset(BaseDataset):
             A_mask = (A_mask > 0.5).float()
             result["A_mask"] = A_mask
 
+        return result
+
+    def _getitem_foreground_crop(self, A_path, B_path, A_img, B_img):
+        """Foreground-biased crop variant of __getitem__ (--foreground_crop).
+
+        The A crop position is sampled from the A silhouette mask (periphery
+        up-weighted so leg tips are not under-represented); the A mask is cropped
+        identically. B, whose subject is already frame-centered, gets a centered
+        crop so the two crop distributions stay comparable. Reuses the 'crop'
+        preprocess with an explicit crop_pos so power-of-2 / tensor / normalize
+        stay exactly as in the standard path.
+        """
+        crop_size = self.opt.crop_size
+        mask_path = os.path.join(
+            self.dir_A_mask, os.path.splitext(os.path.basename(A_path))[0] + ".png"
+        )
+        A_mask_pil = Image.open(mask_path).convert("L")
+
+        crop_pos_A = compute_foreground_crop_pos(
+            A_mask_pil, crop_size, getattr(self.opt, 'foreground_periphery_power', 1.0)
+        )
+        crop_pos_B = compute_center_crop_pos(
+            B_img.size, crop_size, getattr(self.opt, 'center_patch_offset', 0)
+        )
+
+        flip_A = (not self.opt.no_flip) and (random.random() < 0.5)
+        flip_B = (not self.opt.no_flip) and (random.random() < 0.5)
+
+        crop_opt = util.copyconf(self.opt, preprocess='crop')
+
+        A = get_transform(crop_opt, params={'crop_pos': crop_pos_A, 'flip': flip_A})(A_img)
+        B = get_transform(crop_opt, params={'crop_pos': crop_pos_B, 'flip': flip_B})(B_img)
+
+        result = {'A': A, 'B': B, 'A_paths': A_path, 'B_paths': B_path}
+
+        mask_transform = get_transform(
+            crop_opt,
+            params={'crop_pos': crop_pos_A, 'flip': flip_A},
+            method=Image.NEAREST,
+            convert=False,
+        )
+        A_mask_pil = mask_transform(A_mask_pil)
+        A_mask = TF.to_tensor(A_mask_pil)
+        A_mask = (A_mask > 0.5).float()
+        result["A_mask"] = A_mask
         return result
 
     def __len__(self):
