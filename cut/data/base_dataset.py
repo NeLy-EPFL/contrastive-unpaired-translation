@@ -257,7 +257,7 @@ def __center_patch(img, size, max_offset=50, distribution='uniform'):
     return img.crop((gridx, gridy, gridx + size, gridy + size))
 
 def curriculum_full_image_probability(
-    epoch, start_prob, end_prob, decay_epochs, decay_type='cosine'
+    epoch, start_prob, end_prob, decay_epochs, decay_type='cosine', warmup_epochs=0
 ):
     """Probability of the whole-frame (resize) branch of random_center_patch.
 
@@ -267,14 +267,23 @@ def curriculum_full_image_probability(
     crops (hard -- fine body-part texture), settling at a nonzero floor that is
     kept as a global-consistency regularizer.
 
-    epoch is 1-indexed. The probability goes from start_prob at epoch 1 to
-    end_prob at decay_epochs and stays at end_prob afterwards. decay_type is
-    'cosine' (smooth ease-out) or 'linear'. decay_epochs <= 0 disables the decay
-    (constant start_prob).
+    epoch is 1-indexed. The probability is held at start_prob for the first
+    warmup_epochs epochs (a pure whole-frame warmup), then decays start_prob ->
+    end_prob, reaching end_prob at decay_epochs and staying there afterwards.
+    decay_type is 'cosine' (smooth ease-out) or 'linear'. decay_epochs <= 0
+    disables the decay (constant start_prob). warmup_epochs defaults to 0 (decay
+    from epoch 1). Reach the floor a few epochs before the LR anneal begins so
+    the input distribution is fixed before and throughout the anneal.
     """
     if decay_epochs is None or decay_epochs <= 0:
         return start_prob
-    progress = (epoch - 1) / float(decay_epochs)
+    warmup = max(0, int(warmup_epochs))
+    if epoch <= warmup:
+        return start_prob
+    span = decay_epochs - warmup
+    if span <= 0:
+        return end_prob
+    progress = (epoch - warmup - 1) / float(span)
     progress = min(1.0, max(0.0, progress))
     if decay_type == 'linear':
         remaining = 1.0 - progress

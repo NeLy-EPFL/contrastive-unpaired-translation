@@ -100,19 +100,40 @@ class UnalignedDataset(BaseDataset):
                 getattr(self.opt, 'curriculum_full_image_end_prob', 0.15),
                 decay_epochs,
                 getattr(self.opt, 'curriculum_decay_type', 'cosine'),
+                getattr(self.opt, 'curriculum_full_image_warmup_epochs', 0),
             )
 
         # Foreground-biased crop path (--foreground_crop): the A crop position is
-        # drawn from the A silhouette mask instead of uniformly. Activates only
-        # once current_epoch >= foreground_crop_start_epoch, so a full-image
-        # curriculum (via the standard --preprocess) can run first.
+        # drawn from the A silhouette mask instead of uniformly. It obeys the SAME
+        # cosine curriculum as random_center_patch: with probability
+        # full_image_prob (decaying from start -> end over the schedule) take the
+        # whole-frame (resize) branch below instead of a crop, so the model sees
+        # mostly whole flies early and mostly zoomed crops later. The whole-frame
+        # branch is a plain resize with no mask dependency; the silhouette mask is
+        # only consulted when a foreground crop is actually taken.
         foreground_active = (
             getattr(self.opt, 'foreground_crop', False)
             and self.has_mask_A
             and self.current_epoch >= getattr(self.opt, 'foreground_crop_start_epoch', 0)
         )
         if foreground_active:
-            return self._getitem_foreground_crop(A_path, B_path, A_img, B_img)
+            fg_decay_epochs = getattr(self.opt, 'curriculum_full_image_decay_epochs', 0)
+            if fg_decay_epochs <= 0:
+                fg_decay_epochs = self.opt.n_epochs
+            full_image_prob = curriculum_full_image_probability(
+                self.current_epoch,
+                getattr(self.opt, 'curriculum_full_image_start_prob', 0.5),
+                getattr(self.opt, 'curriculum_full_image_end_prob', 0.15),
+                fg_decay_epochs,
+                getattr(self.opt, 'curriculum_decay_type', 'cosine'),
+                getattr(self.opt, 'curriculum_full_image_warmup_epochs', 0),
+            )
+            if random.random() >= full_image_prob:
+                return self._getitem_foreground_crop(A_path, B_path, A_img, B_img)
+            # else: fall through to the whole-frame resize path below (true full
+            # frame). For the disc / paired arms the B mask is not emitted on these
+            # whole-frame samples, so their weighting/pairing simply applies to the
+            # crop samples and these fall back to the standard global loss.
 
         transform = get_transform(modified_opt)
 
