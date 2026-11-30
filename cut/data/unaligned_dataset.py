@@ -58,6 +58,34 @@ class UnalignedDataset(BaseDataset):
         if self.has_mask_B:
             print(f"Found domain-B mask directory: {self.dir_B_mask}")
 
+        # Whether this run emits a domain-B mask for EVERY sample. B masks are
+        # consumed only by --paired_crop (B crop placement) and the discriminator
+        # foreground weighting (real_B side). Decide this ONCE, here, not per
+        # sample: every item in a batch must carry the same dict keys or torch's
+        # default_collate raises KeyError('B_mask'). The crop path emits the real
+        # cropped B mask; the whole-frame branch and any frame whose B mask file
+        # is absent emit a neutral all-foreground mask instead -- a no-op
+        # downstream, since an all-ones weight reduces to the standard CUT loss.
+        self.emit_B_mask = self.has_mask_B and (
+            getattr(opt, "paired_crop", False)
+            or getattr(opt, "discriminator_foreground_weight", 1.0) < 1.0
+        )
+        self._warned_missing_b_mask = False
+
+    def _a_mask_path(self, image_path):
+        """Path to the domain-A mask paired with an A image (same stem, .png)."""
+        return os.path.join(
+            self.dir_A_mask,
+            os.path.splitext(os.path.basename(image_path))[0] + ".png",
+        )
+
+    def _b_mask_path(self, image_path):
+        """Path to the domain-B mask paired with a B image (same stem, .png)."""
+        return os.path.join(
+            self.dir_B_mask,
+            os.path.splitext(os.path.basename(image_path))[0] + ".png",
+        )
+
     def __getitem__(self, index):
         """Return a data point and its metadata information.
 
@@ -147,10 +175,7 @@ class UnalignedDataset(BaseDataset):
         result = {'A': A, 'B': B, 'A_paths': A_path, 'B_paths': B_path}
 
         if self.has_mask_A:
-            mask_path = os.path.join(
-                self.dir_A_mask, os.path.splitext(os.path.basename(A_path))[0] + ".png"
-            )
-            A_mask_pil = Image.open(mask_path).convert("L")
+            A_mask_pil = Image.open(self._a_mask_path(A_path)).convert("L")
             random.setstate(py_state)
             torch.set_rng_state(torch_state)
             # Same spatial transforms, but NEAREST interpolation (preserve binary
@@ -160,6 +185,13 @@ class UnalignedDataset(BaseDataset):
             A_mask = TF.to_tensor(A_mask_pil)
             A_mask = (A_mask > 0.5).float()
             result["A_mask"] = A_mask
+
+        # Keep every sample's dict keys constant for the default collate: if this
+        # run emits B masks at all, the whole-frame branch (no crop placement)
+        # emits a neutral all-foreground B mask. All-ones weight is a no-op, so
+        # this sample falls back to the standard global GAN loss.
+        if self.emit_B_mask:
+            result["B_mask"] = torch.ones((1, B.shape[-2], B.shape[-1]))
 
         return result
 
@@ -174,10 +206,7 @@ class UnalignedDataset(BaseDataset):
         stay exactly as in the standard path.
         """
         crop_size = self.opt.crop_size
-        mask_path = os.path.join(
-            self.dir_A_mask, os.path.splitext(os.path.basename(A_path))[0] + ".png"
-        )
-        A_mask_pil = Image.open(mask_path).convert("L")
+        A_mask_pil = Image.open(self._a_mask_path(A_path)).convert("L")
 
         crop_pos_A = compute_foreground_crop_pos(
             A_mask_pil, crop_size, getattr(self.opt, 'foreground_periphery_power', 1.0)
@@ -187,17 +216,24 @@ class UnalignedDataset(BaseDataset):
         # --paired_crop, place the B crop on the B foreground nearest the A crop
         # center so both crops land on comparable body regions; otherwise center.
         paired_crop = getattr(self.opt, 'paired_crop', False)
-        need_b_mask = self.has_mask_B and (
-            paired_crop
-            or getattr(self.opt, 'discriminator_foreground_weight', 1.0) < 1.0
-        )
+        # This run emits a B mask for every sample (self.emit_B_mask) or for none,
+        # so batch keys stay constant. Load the per-frame B mask when the file
+        # exists; a real B mask also lets --paired_crop place the B crop on the
+        # matching body region. A missing B file falls back to a centered crop and
+        # a neutral mask (emitted below).
         B_mask_pil = None
-        if need_b_mask:
-            b_mask_path = os.path.join(
-                self.dir_B_mask, os.path.splitext(os.path.basename(B_path))[0] + ".png"
-            )
+        if self.emit_B_mask:
+            b_mask_path = self._b_mask_path(B_path)
             if os.path.isfile(b_mask_path):
                 B_mask_pil = Image.open(b_mask_path).convert("L")
+            elif not self._warned_missing_b_mask:
+                print(
+                    f"[UnalignedDataset] WARNING: missing domain-B mask "
+                    f"'{b_mask_path}'. Using an all-foreground B mask (standard "
+                    f"GAN loss for such frames). Check trainB_mask/testB_mask "
+                    f"coverage against the B image split."
+                )
+                self._warned_missing_b_mask = True
 
         if paired_crop and B_mask_pil is not None:
             target_center = (
@@ -229,15 +265,19 @@ class UnalignedDataset(BaseDataset):
         A_mask = TF.to_tensor(a_mask_transform(A_mask_pil))
         result["A_mask"] = (A_mask > 0.5).float()
 
-        if B_mask_pil is not None:
-            b_mask_transform = get_transform(
-                crop_opt,
-                params={'crop_pos': crop_pos_B, 'flip': flip_B},
-                method=Image.NEAREST,
-                convert=False,
-            )
-            B_mask = TF.to_tensor(b_mask_transform(B_mask_pil))
-            result["B_mask"] = (B_mask > 0.5).float()
+        if self.emit_B_mask:
+            if B_mask_pil is not None:
+                b_mask_transform = get_transform(
+                    crop_opt,
+                    params={'crop_pos': crop_pos_B, 'flip': flip_B},
+                    method=Image.NEAREST,
+                    convert=False,
+                )
+                B_mask = TF.to_tensor(b_mask_transform(B_mask_pil))
+                result["B_mask"] = (B_mask > 0.5).float()
+            else:
+                # Missing B file: neutral all-foreground mask sized to the B crop.
+                result["B_mask"] = torch.ones((1, B.shape[-2], B.shape[-1]))
         return result
 
     def __len__(self):
