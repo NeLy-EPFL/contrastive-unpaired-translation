@@ -1,5 +1,5 @@
 import os.path
-from cut.data.base_dataset import BaseDataset, get_transform, compute_foreground_crop_pos, compute_center_crop_pos, compute_paired_crop_pos, curriculum_full_image_probability
+from cut.data.base_dataset import BaseDataset, get_transform, compute_foreground_crop_pos, compute_center_crop_pos, compute_paired_crop_pos, compute_centroid_crop_pos, compute_mirrored_crop_pos, curriculum_full_image_probability
 from cut.data.image_folder import make_dataset
 from PIL import Image
 import random
@@ -145,6 +145,10 @@ class UnalignedDataset(BaseDataset):
             and self.current_epoch >= getattr(self.opt, 'foreground_crop_start_epoch', 0)
         )
         if foreground_active:
+            # Per-body-part models crop on the part centroid every time: no
+            # whole-frame curriculum (the task is one part, consistent framing).
+            if getattr(self.opt, 'bodypart_crop', False):
+                return self._getitem_foreground_crop(A_path, B_path, A_img, B_img)
             fg_decay_epochs = getattr(self.opt, 'curriculum_full_image_decay_epochs', 0)
             if fg_decay_epochs <= 0:
                 fg_decay_epochs = self.opt.n_epochs
@@ -198,53 +202,72 @@ class UnalignedDataset(BaseDataset):
     def _getitem_foreground_crop(self, A_path, B_path, A_img, B_img):
         """Foreground-biased crop variant of __getitem__ (--foreground_crop).
 
-        The A crop position is sampled from the A silhouette mask (periphery
-        up-weighted so leg tips are not under-represented); the A mask is cropped
-        identically. B, whose subject is already frame-centered, gets a centered
-        crop so the two crop distributions stay comparable. Reuses the 'crop'
-        preprocess with an explicit crop_pos so power-of-2 / tensor / normalize
-        stay exactly as in the standard path.
+        Default mode: the A crop position is sampled from the A silhouette mask
+        (periphery up-weighted so leg tips are not under-represented) and B,
+        whose subject is already frame-centered, gets a centered crop so the two
+        crop distributions stay comparable. With --bodypart_crop instead: the A
+        crop is centered on the part mask's centroid (plus optional jitter) and
+        the same window is mirrored onto B. Either way the A mask is cropped
+        identically to A, and this reuses the 'crop' preprocess with an explicit
+        crop_pos so power-of-2 / tensor / normalize stay exactly as in the
+        standard path.
         """
         crop_size = self.opt.crop_size
+        half = crop_size // 2
         A_mask_pil = Image.open(self._a_mask_path(A_path)).convert("L")
 
-        crop_pos_A = compute_foreground_crop_pos(
-            A_mask_pil, crop_size, getattr(self.opt, 'foreground_periphery_power', 1.0)
-        )
-        # Domain-B crop position. Load the B mask only when it is needed
-        # (--paired_crop or discriminator foreground weighting). With
-        # --paired_crop, place the B crop on the B foreground nearest the A crop
-        # center so both crops land on comparable body regions; otherwise center.
-        paired_crop = getattr(self.opt, 'paired_crop', False)
-        # This run emits a B mask for every sample (self.emit_B_mask) or for none,
-        # so batch keys stay constant. Load the per-frame B mask when the file
-        # exists; a real B mask also lets --paired_crop place the B crop on the
-        # matching body region. A missing B file falls back to a centered crop and
-        # a neutral mask (emitted below).
-        B_mask_pil = None
-        if self.emit_B_mask:
-            b_mask_path = self._b_mask_path(B_path)
-            if os.path.isfile(b_mask_path):
-                B_mask_pil = Image.open(b_mask_path).convert("L")
-            elif not self._warned_missing_b_mask:
-                print(
-                    f"[UnalignedDataset] WARNING: missing domain-B mask "
-                    f"'{b_mask_path}'. Using an all-foreground B mask (standard "
-                    f"GAN loss for such frames). Check trainB_mask/testB_mask "
-                    f"coverage against the B image split."
-                )
-                self._warned_missing_b_mask = True
-
-        if paired_crop and B_mask_pil is not None:
-            target_center = (
-                crop_pos_A[0] + crop_size // 2,
-                crop_pos_A[1] + crop_size // 2,
+        if getattr(self.opt, 'bodypart_crop', False):
+            # Per-body-part mode: center the crop on the part mask's centroid
+            # (plus a small optional jitter) so every crop frames the same part,
+            # and mirror that exact window onto B so it lands on the same part of
+            # the (centered) real fly. No B mask is consulted in this mode.
+            crop_pos_A = compute_centroid_crop_pos(
+                A_mask_pil, crop_size, getattr(self.opt, 'bodypart_crop_jitter', 0)
             )
-            crop_pos_B = compute_paired_crop_pos(B_mask_pil, target_center, crop_size)
+            a_crop_center = (crop_pos_A[0] + half, crop_pos_A[1] + half)
+            crop_pos_B = compute_mirrored_crop_pos(
+                a_crop_center, A_img.size, B_img.size, crop_size
+            )
+            B_mask_pil = None
         else:
-            crop_pos_B = compute_center_crop_pos(
-                B_img.size, crop_size, getattr(self.opt, 'center_patch_offset', 0)
+            crop_pos_A = compute_foreground_crop_pos(
+                A_mask_pil, crop_size, getattr(self.opt, 'foreground_periphery_power', 1.0)
             )
+            # Domain-B crop position. Load the B mask only when it is needed
+            # (--paired_crop or discriminator foreground weighting). With
+            # --paired_crop, place the B crop on the B foreground nearest the A
+            # crop center so both crops land on comparable body regions; otherwise
+            # center.
+            paired_crop = getattr(self.opt, 'paired_crop', False)
+            # This run emits a B mask for every sample (self.emit_B_mask) or for
+            # none, so batch keys stay constant. Load the per-frame B mask when the
+            # file exists; a real B mask also lets --paired_crop place the B crop on
+            # the matching body region. A missing B file falls back to a centered
+            # crop and a neutral mask (emitted below).
+            B_mask_pil = None
+            if self.emit_B_mask:
+                b_mask_path = self._b_mask_path(B_path)
+                if os.path.isfile(b_mask_path):
+                    B_mask_pil = Image.open(b_mask_path).convert("L")
+                elif not self._warned_missing_b_mask:
+                    print(
+                        f"[UnalignedDataset] WARNING: missing domain-B mask "
+                        f"'{b_mask_path}'. Using an all-foreground B mask (standard "
+                        f"GAN loss for such frames). Check trainB_mask/testB_mask "
+                        f"coverage against the B image split."
+                    )
+                    self._warned_missing_b_mask = True
+
+            if paired_crop and B_mask_pil is not None:
+                target_center = (
+                    crop_pos_A[0] + half,
+                    crop_pos_A[1] + half,
+                )
+                crop_pos_B = compute_paired_crop_pos(B_mask_pil, target_center, crop_size)
+            else:
+                crop_pos_B = compute_center_crop_pos(
+                    B_img.size, crop_size, getattr(self.opt, 'center_patch_offset', 0)
+                )
 
         flip_A = (not self.opt.no_flip) and (random.random() < 0.5)
         flip_B = (not self.opt.no_flip) and (random.random() < 0.5)

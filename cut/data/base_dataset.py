@@ -413,6 +413,57 @@ def compute_paired_crop_pos(mask_pil, target_center, crop_size):
     return (center_x - half, center_y - half)
 
 
+def compute_centroid_crop_pos(mask_pil, crop_size, jitter=0):
+    """Top-left crop position centered on the mask's center of mass.
+
+    For the per-body-part models: the crop frames the SAME part on every sample
+    by placing the window on the centroid of the (single body-part) mask, rather
+    than sampling a random foreground point. An optional uniform jitter of
+    +/- `jitter` px per axis adds a little translation variety without drifting
+    off the part. Clamped so the window stays in bounds; centered fallback when
+    the mask is empty or the image is smaller than the crop.
+    """
+    mask = np.asarray(mask_pil.convert("L"), dtype=np.float32)
+    height, width = mask.shape
+    half = crop_size // 2
+    foreground_ys, foreground_xs = np.nonzero(mask > 127)
+    if foreground_xs.size == 0:
+        return (max(0, (width - crop_size) // 2), max(0, (height - crop_size) // 2))
+    center_x = float(foreground_xs.mean())
+    center_y = float(foreground_ys.mean())
+    if jitter > 0:
+        center_x += random.uniform(-jitter, jitter)
+        center_y += random.uniform(-jitter, jitter)
+    x0 = int(round(center_x - half))
+    y0 = int(round(center_y - half))
+    x0 = max(0, min(x0, max(0, width - crop_size)))
+    y0 = max(0, min(y0, max(0, height - crop_size)))
+    return (x0, y0)
+
+
+def compute_mirrored_crop_pos(a_crop_center, a_size, b_size, crop_size):
+    """Top-left crop position for B framing the SAME relative location as A.
+
+    Both flies are centered and similarly framed, so placing the B crop at the
+    position of the A crop -- scaled by the B/A size ratio in case the two
+    domains differ in resolution -- lands it on the same body part on average,
+    without needing a per-part mask for B. a_crop_center is the (x, y) center of
+    the A crop window in A pixel coordinates; a_size / b_size are PIL (w, h)
+    sizes. Clamped to stay in bounds.
+    """
+    a_width, a_height = a_size
+    b_width, b_height = b_size
+    a_center_x, a_center_y = a_crop_center
+    center_x = a_center_x / max(1, a_width) * b_width
+    center_y = a_center_y / max(1, a_height) * b_height
+    half = crop_size // 2
+    x0 = int(round(center_x - half))
+    y0 = int(round(center_y - half))
+    x0 = max(0, min(x0, max(0, b_width - crop_size)))
+    y0 = max(0, min(y0, max(0, b_height - crop_size)))
+    return (x0, y0)
+
+
 def __flip(img, flip):
     if flip:
         return img.transpose(Image.FLIP_LEFT_RIGHT)
