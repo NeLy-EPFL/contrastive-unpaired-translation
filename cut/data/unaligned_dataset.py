@@ -1,5 +1,6 @@
 import os.path
-from cut.data.base_dataset import BaseDataset, get_transform, compute_foreground_crop_pos, compute_center_crop_pos, compute_paired_crop_pos, compute_centroid_crop_pos, compute_mirrored_crop_pos, curriculum_full_image_probability
+from cut.data.base_dataset import BaseDataset, get_transform, compute_foreground_crop_pos, compute_center_crop_pos, compute_paired_crop_pos, compute_centroid_crop_pos, compute_joint_crop_pos, compute_mirrored_crop_pos, rotate_about_center, curriculum_full_image_probability
+import numpy as np
 from cut.data.image_folder import make_dataset
 from PIL import Image
 import random
@@ -71,6 +72,83 @@ class UnalignedDataset(BaseDataset):
             or getattr(opt, "discriminator_foreground_weight", 1.0) < 1.0
         )
         self._warned_missing_b_mask = False
+
+        # --joint_crop: center each A crop on a leg joint keypoint (random leg per
+        # sample) instead of the part-mask centroid. Load the keypoint NPZ now and
+        # resolve, for the requested joint, the segment column whose PROXIMAL
+        # endpoint IS that joint, for every requested leg.
+        self.joint_crop = getattr(opt, "joint_crop", False)
+        if self.joint_crop:
+            self._init_joint_index(opt)
+        self._warned_missing_joint = False
+
+    # Joint -> the leg segment whose PROXIMAL endpoint coincides with that joint.
+    _JOINT_CHILD_SUFFIX = {
+        "femur_tibia": "tibia",     # femur-tibia joint = tibia proximal end
+        "tibia_tarsus": "tarsus1",  # tibia-tarsus joint = tarsus1 proximal end
+    }
+
+    def _init_joint_index(self, opt):
+        if opt.joint_name is None:
+            raise ValueError("--joint_crop requires --joint_name {femur_tibia|tibia_tarsus}")
+        suffix = self._JOINT_CHILD_SUFFIX[opt.joint_name]
+        self.joint_legs = [leg.strip() for leg in opt.joint_legs.split(",") if leg.strip()]
+        if not self.joint_legs:
+            raise ValueError("--joint_legs resolved to an empty list")
+
+        ann_root = opt.joint_annotation_root or os.path.join(opt.dataroot, "annotations")
+        split_A = os.path.basename(self.dir_A)  # e.g. 'trainA'
+        npz_path = os.path.join(ann_root, f"{split_A}_{opt.joint_annotation_suffix}.npz")
+        if not os.path.isfile(npz_path):
+            raise FileNotFoundError(
+                f"--joint_crop: keypoint annotation NPZ not found at '{npz_path}'. "
+                f"Expected a [N, K, 2, 2] file with keys rel_paths / xy / segment_names "
+                f"(as written by poseforge extract_dataset_bodypart.py) for this split."
+            )
+        data = np.load(npz_path, allow_pickle=False)
+        for key in ("rel_paths", "xy", "segment_names"):
+            if key not in data:
+                raise ValueError(f"--joint_crop: missing key '{key}' in {npz_path}")
+        xy = data["xy"].astype(np.float32, copy=False)  # [N, K, 2, 2]
+        segment_names = [str(name) for name in data["segment_names"].tolist()]
+        segment_to_col = {name: i for i, name in enumerate(segment_names)}
+
+        # Column (in xy) of the child segment for each requested leg; its endpoint
+        # index 0 (proximal) is the joint point.
+        self.joint_cols = {}
+        for leg in self.joint_legs:
+            seg_name = f"{leg}_{suffix}"
+            if seg_name not in segment_to_col:
+                raise ValueError(
+                    f"--joint_crop: segment '{seg_name}' (for leg '{leg}', joint "
+                    f"'{opt.joint_name}') is not in segment_names of {npz_path}. "
+                    f"Available: {segment_names}"
+                )
+            self.joint_cols[leg] = segment_to_col[seg_name]
+
+        path_to_row = {}
+        for row, raw in enumerate(data["rel_paths"].tolist()):
+            path_to_row[str(raw)] = row
+        self._joint_xy = xy
+        self._joint_path_to_row = path_to_row
+        print(
+            f"[joint_crop] loaded {xy.shape[0]} frames from {npz_path}; joint "
+            f"'{opt.joint_name}' on legs {self.joint_legs}"
+        )
+
+    def _joint_center_for(self, A_path):
+        """Random valid leg-joint (x, y) for this A image, or None if none valid."""
+        rel = os.path.relpath(A_path, self.opt.dataroot).replace(os.sep, "/")
+        row = self._joint_path_to_row.get(rel)
+        if row is None:
+            return None
+        legs = list(self.joint_legs)
+        random.shuffle(legs)
+        for leg in legs:
+            pt = self._joint_xy[row, self.joint_cols[leg], 0]  # proximal endpoint (x, y)
+            if np.isfinite(pt).all():
+                return (float(pt[0]), float(pt[1]))
+        return None
 
     def _a_mask_path(self, image_path):
         """Path to the domain-A mask paired with an A image (same stem, .png)."""
@@ -221,9 +299,21 @@ class UnalignedDataset(BaseDataset):
             # (plus a small optional jitter) so every crop frames the same part,
             # and mirror that exact window onto B so it lands on the same part of
             # the (centered) real fly. No B mask is consulted in this mode.
-            crop_pos_A = compute_centroid_crop_pos(
-                A_mask_pil, crop_size, getattr(self.opt, 'bodypart_crop_jitter', 0)
-            )
+            jitter = getattr(self.opt, 'bodypart_crop_jitter', 0)
+            joint_center = self._joint_center_for(A_path) if self.joint_crop else None
+            if self.joint_crop and joint_center is None and not self._warned_missing_joint:
+                print(
+                    f"[joint_crop] WARNING: no valid leg joint for some frames "
+                    f"(e.g. '{A_path}'); falling back to the part-mask centroid. "
+                    f"Check keypoint coverage/finiteness in the annotation NPZ."
+                )
+                self._warned_missing_joint = True
+            if joint_center is not None:
+                crop_pos_A = compute_joint_crop_pos(
+                    joint_center, A_img.size, crop_size, jitter
+                )
+            else:
+                crop_pos_A = compute_centroid_crop_pos(A_mask_pil, crop_size, jitter)
             a_crop_center = (crop_pos_A[0] + half, crop_pos_A[1] + half)
             crop_pos_B = compute_mirrored_crop_pos(
                 a_crop_center, A_img.size, B_img.size, crop_size
@@ -268,6 +358,22 @@ class UnalignedDataset(BaseDataset):
                 crop_pos_B = compute_center_crop_pos(
                     B_img.size, crop_size, getattr(self.opt, 'center_patch_offset', 0)
                 )
+
+        # Rotation augmentation (--crop_rotation_deg): rotate each image about its
+        # crop center by an independent random angle BEFORE the window is cut, so
+        # the fixed crop_pos window stays centered on the same point and corners
+        # pull in real surrounding pixels. Masks rotate with their image (nearest).
+        rot_deg = getattr(self.opt, 'crop_rotation_deg', 0.0)
+        if rot_deg > 0.0:
+            a_crop_center = (crop_pos_A[0] + half, crop_pos_A[1] + half)
+            b_crop_center = (crop_pos_B[0] + half, crop_pos_B[1] + half)
+            angle_A = random.uniform(-rot_deg, rot_deg)
+            angle_B = random.uniform(-rot_deg, rot_deg)
+            A_img = rotate_about_center(A_img, angle_A, a_crop_center, method=Image.BICUBIC, fill=(0, 0, 0))
+            A_mask_pil = rotate_about_center(A_mask_pil, angle_A, a_crop_center, method=Image.NEAREST, fill=0)
+            B_img = rotate_about_center(B_img, angle_B, b_crop_center, method=Image.BICUBIC, fill=(0, 0, 0))
+            if B_mask_pil is not None:
+                B_mask_pil = rotate_about_center(B_mask_pil, angle_B, b_crop_center, method=Image.NEAREST, fill=0)
 
         flip_A = (not self.opt.no_flip) and (random.random() < 0.5)
         flip_B = (not self.opt.no_flip) and (random.random() < 0.5)

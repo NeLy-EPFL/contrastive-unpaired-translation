@@ -441,6 +441,42 @@ def compute_centroid_crop_pos(mask_pil, crop_size, jitter=0):
     return (x0, y0)
 
 
+def compute_joint_crop_pos(center_xy, img_size, crop_size, jitter=0):
+    """Top-left crop position centered on an explicit keypoint (e.g. a leg joint).
+
+    Like compute_centroid_crop_pos but the center is given directly as an (x, y)
+    keypoint in image pixel coordinates rather than read from a mask. Used by
+    --joint_crop so the per-leg-joint models frame the joint on every sample.
+    An optional uniform jitter of +/- `jitter` px per axis adds translation
+    variety. Clamped so the window stays in bounds.
+    """
+    width, height = img_size
+    half = crop_size // 2
+    center_x = float(center_xy[0])
+    center_y = float(center_xy[1])
+    if jitter > 0:
+        center_x += random.uniform(-jitter, jitter)
+        center_y += random.uniform(-jitter, jitter)
+    x0 = int(round(center_x - half))
+    y0 = int(round(center_y - half))
+    x0 = max(0, min(x0, max(0, width - crop_size)))
+    y0 = max(0, min(y0, max(0, height - crop_size)))
+    return (x0, y0)
+
+
+def rotate_about_center(img, angle_deg, center, method=Image.BICUBIC, fill=0):
+    """Rotate a PIL image by `angle_deg` about `center` (x, y), keeping its size.
+
+    Used by --crop_rotation_deg: the full image is rotated about the crop center
+    before the fixed window is cut, so the window content is the rotated scene and
+    corners that stay inside the original frame keep real pixels (areas rotated in
+    from outside the frame are filled with `fill`). A no-op when angle is 0.
+    """
+    if angle_deg == 0.0:
+        return img
+    return img.rotate(angle_deg, resample=method, center=center, expand=False, fillcolor=fill)
+
+
 def compute_mirrored_crop_pos(a_crop_center, a_size, b_size, crop_size):
     """Top-left crop position for B framing the SAME relative location as A.
 
