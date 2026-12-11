@@ -500,6 +500,194 @@ def compute_mirrored_crop_pos(a_crop_center, a_size, b_size, crop_size):
     return (x0, y0)
 
 
+def split_body_and_legs(silhouette_pil, body_opening_radius, minimum_piece_area=300):
+    """Split a whole-fly silhouette into (body, legs) boolean arrays.
+
+    A morphological opening with a disk of radius `body_opening_radius` removes
+    every structure thinner than the disk (legs, antennae, wing edges) and keeps
+    the body blob; the legs are the silhouette minus that body. Only the largest
+    opened component is treated as the body, so a stray thick blob is not. The
+    opening also leaves hundreds of tiny slivers along the body outline; pieces
+    smaller than `minimum_piece_area` pixels are dropped so a crop never snaps
+    onto the body edge (on real 900x900 frames, >= 300 px keeps ~5 pieces per
+    frame, about one per visible leg, and ~93% of the leg pixels). Uses OpenCV
+    (imported here so CUT does not need it unless this mode is used).
+    """
+    import cv2
+
+    silhouette = (np.asarray(silhouette_pil.convert("L")) > 127).astype(np.uint8)
+    kernel_size = 2 * int(body_opening_radius) + 1
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
+    body = cv2.morphologyEx(silhouette, cv2.MORPH_OPEN, kernel)
+    number_of_labels, labels, statistics, _ = cv2.connectedComponentsWithStats(body, connectivity=8)
+    if number_of_labels > 1:
+        largest_label = 1 + int(np.argmax(statistics[1:, cv2.CC_STAT_AREA]))
+        body = (labels == largest_label).astype(np.uint8)
+    legs = ((silhouette > 0) & (body == 0)).astype(np.uint8)
+    number_of_labels, labels, statistics, _ = cv2.connectedComponentsWithStats(legs, connectivity=8)
+    large_labels = 1 + np.nonzero(statistics[1:, cv2.CC_STAT_AREA] >= minimum_piece_area)[0]
+    legs = np.isin(labels, large_labels)
+    return body > 0, legs
+
+
+def compute_legs_only_mask(silhouette_pil, body_opening_radius, minimum_piece_area=300):
+    """Legs-only mask (PIL 'L', 255 = leg) from a whole-fly silhouette.
+
+    See split_body_and_legs for how the body is removed.
+    """
+    _, legs = split_body_and_legs(silhouette_pil, body_opening_radius, minimum_piece_area)
+    return Image.fromarray(legs.astype(np.uint8) * 255, mode="L")
+
+
+def compute_position_along_leg(body, legs):
+    """Per leg pixel, its relative position along its leg piece: 0 at the body, 1 at the tip.
+
+    Each connected leg piece is treated as a path leaving the body. The distance
+    of every leg pixel is measured ALONG the leg (shortest path through leg
+    pixels, 8-connected) from the piece's pixel closest to the body, offset by
+    that pixel's straight-line gap to the body (a piece detached by a dark-field
+    dropout still starts at its real distance). Dividing by the piece's largest
+    such distance (its tip) makes the position independent of leg length and
+    pose. Returns a float array, NaN off the legs. Uses SciPy (imported here).
+    """
+    from scipy import ndimage
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import dijkstra
+
+    position = np.full(legs.shape, np.nan)
+    leg_ys, leg_xs = np.nonzero(legs)
+    pixel_count = leg_ys.size
+    if pixel_count == 0:
+        return position
+    pixel_index = -np.ones(legs.shape, dtype=np.int64)
+    pixel_index[leg_ys, leg_xs] = np.arange(pixel_count)
+
+    rows, columns, weights = [], [], []
+    for step_y, step_x, step_length in ((0, 1, 1.0), (1, 0, 1.0), (1, 1, 2 ** 0.5), (1, -1, 2 ** 0.5)):
+        neighbor_ys, neighbor_xs = leg_ys + step_y, leg_xs + step_x
+        inside = (neighbor_ys < legs.shape[0]) & (neighbor_xs >= 0) & (neighbor_xs < legs.shape[1])
+        neighbor = np.full(pixel_count, -1, dtype=np.int64)
+        neighbor[inside] = pixel_index[neighbor_ys[inside], neighbor_xs[inside]]
+        connected = neighbor >= 0
+        rows.append(np.nonzero(connected)[0])
+        columns.append(neighbor[connected])
+        weights.append(np.full(int(connected.sum()), step_length))
+
+    # A virtual source node (index pixel_count) linked to each piece's pixel
+    # closest to the body, with that pixel's straight-line gap to the body.
+    distance_to_body = ndimage.distance_transform_edt(~body)
+    piece_labels, _ = ndimage.label(legs, structure=np.ones((3, 3)))
+    piece_of_pixel = piece_labels[leg_ys, leg_xs]
+    gap_of_pixel = distance_to_body[leg_ys, leg_xs]
+    roots = ndimage.minimum_position(gap_of_pixel, piece_of_pixel, np.unique(piece_of_pixel))
+    roots = np.array([root[0] for root in roots], dtype=np.int64)
+    rows.append(np.full(roots.size, pixel_count))
+    columns.append(roots)
+    weights.append(gap_of_pixel[roots] + 1e-3)
+
+    graph = coo_matrix(
+        (np.concatenate(weights), (np.concatenate(rows), np.concatenate(columns))),
+        shape=(pixel_count + 1, pixel_count + 1),
+    ).tocsr()
+    distance_along = dijkstra(graph, directed=False, indices=pixel_count)[:pixel_count]
+    tip_distance = ndimage.maximum(distance_along, piece_of_pixel, piece_of_pixel)
+    position[leg_ys, leg_xs] = distance_along / np.maximum(tip_distance, 1.0)
+    return position
+
+
+# Offline leg-position maps (written by poseforge's
+# extract_real_leg_position_maps.py into <phase>B_leg_position/): one uint8 PNG
+# per real image, 0 = not leg, 1..255 = position along the leg from the body
+# (1) to the tip (255). The parameters they were made with sit in this JSON.
+LEG_POSITION_PARAMETERS_FILENAME = "_leg_position_parameters.json"
+
+
+def encode_leg_position_map(legs, position):
+    """uint8 map: 0 off the legs, 1 + round(position * 254) on them."""
+    encoded = np.zeros(legs.shape, dtype=np.uint8)
+    encoded[legs] = 1 + np.round(np.clip(position[legs], 0.0, 1.0) * 254).astype(np.uint8)
+    return encoded
+
+
+def decode_leg_position_map(encoded):
+    """Inverse of encode_leg_position_map: (legs boolean, position float with NaN off the legs)."""
+    encoded = np.asarray(encoded)
+    legs = encoded > 0
+    position = np.full(encoded.shape, np.nan)
+    position[legs] = (encoded[legs].astype(np.float64) - 1.0) / 254.0
+    return legs, position
+
+
+def mirror_crop_center(a_crop_center, a_size, b_size):
+    """A crop center (x, y) mapped to B pixel coordinates by the B/A size ratio."""
+    return (
+        a_crop_center[0] / max(1, a_size[0]) * b_size[0],
+        a_crop_center[1] / max(1, a_size[1]) * b_size[1],
+    )
+
+
+def snap_crop_to_leg(legs, position, target_center, crop_size, band_start=0.0, band_end=1.0):
+    """Top-left crop position centered on the leg pixel nearest target_center.
+
+    `position` (relative position along the leg, see compute_position_along_leg)
+    is only consulted when the band is narrower than the whole leg (0, 1); pass
+    None for the whole leg. If no leg pixel falls in the band, the whole leg is
+    used. Returns None when there are no leg pixels at all.
+    """
+    if not legs.any():
+        return None
+    candidates = legs
+    if position is not None and (band_start > 0.0 or band_end < 1.0):
+        in_band = legs & (position >= band_start) & (position <= band_end)
+        if in_band.any():
+            candidates = in_band
+    candidates_pil = Image.fromarray(candidates.astype(np.uint8) * 255, mode="L")
+    return compute_paired_crop_pos(candidates_pil, target_center, crop_size)
+
+
+def compute_nearest_leg_crop_pos(
+    b_silhouette_pil, a_crop_center, a_size, crop_size, body_opening_radius,
+    minimum_piece_area=300, band_start=0.0, band_end=1.0,
+):
+    """B crop position centered on the real leg pixel nearest the mirrored A center.
+
+    For the leg-joint models: the A crop is centered on a simulated leg joint,
+    but mirroring that location onto the real fly usually lands on background or
+    body (the real legs are posed differently). This mirrors the A center into B
+    coordinates (scaled by the B/A size ratio) and then snaps it to the nearest
+    pixel of the real legs-only mask (see split_body_and_legs), so the real crop
+    is always centered on a real leg.
+
+    band_start / band_end restrict the snap to a stretch of each leg, as a
+    relative position from the body (0) to the tip (1) -- see
+    compute_position_along_leg. Joints sit at different places along the
+    visible leg (on labelled real frames: femur-tibia median 0.18, tibia-tarsus
+    median 0.32), so each leg-joint model snaps to its own stretch. The default
+    (0, 1) is the whole leg and skips the along-leg computation. If no leg pixel
+    falls in the band, the whole leg is used. Returns None when the B silhouette
+    has no leg pixels, so the caller can fall back to the plain mirrored window.
+
+    This computes everything from the silhouette on the fly (~35 ms, ~65 ms with
+    a band, per sample); compute_nearest_leg_crop_pos_from_position_map does the
+    same from a precomputed map in a few milliseconds.
+    """
+    target_center = mirror_crop_center(a_crop_center, a_size, b_silhouette_pil.size)
+    body, legs = split_body_and_legs(b_silhouette_pil, body_opening_radius, minimum_piece_area)
+    position = None
+    if legs.any() and (band_start > 0.0 or band_end < 1.0):
+        position = compute_position_along_leg(body, legs)
+    return snap_crop_to_leg(legs, position, target_center, crop_size, band_start, band_end)
+
+
+def compute_nearest_leg_crop_pos_from_position_map(
+    position_map_pil, a_crop_center, a_size, crop_size, band_start=0.0, band_end=1.0,
+):
+    """Same as compute_nearest_leg_crop_pos, but from a precomputed leg-position map."""
+    legs, position = decode_leg_position_map(np.asarray(position_map_pil.convert("L")))
+    target_center = mirror_crop_center(a_crop_center, a_size, position_map_pil.size)
+    return snap_crop_to_leg(legs, position, target_center, crop_size, band_start, band_end)
+
+
 def __flip(img, flip):
     if flip:
         return img.transpose(Image.FLIP_LEFT_RIGHT)

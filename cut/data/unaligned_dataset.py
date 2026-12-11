@@ -1,5 +1,6 @@
+import json
 import os.path
-from cut.data.base_dataset import BaseDataset, get_transform, compute_foreground_crop_pos, compute_center_crop_pos, compute_paired_crop_pos, compute_centroid_crop_pos, compute_joint_crop_pos, compute_mirrored_crop_pos, rotate_about_center, curriculum_full_image_probability
+from cut.data.base_dataset import BaseDataset, get_transform, compute_foreground_crop_pos, compute_center_crop_pos, compute_paired_crop_pos, compute_centroid_crop_pos, compute_joint_crop_pos, compute_mirrored_crop_pos, compute_nearest_leg_crop_pos, compute_nearest_leg_crop_pos_from_position_map, LEG_POSITION_PARAMETERS_FILENAME, rotate_about_center, curriculum_full_image_probability
 import numpy as np
 from cut.data.image_folder import make_dataset
 from PIL import Image
@@ -73,6 +74,30 @@ class UnalignedDataset(BaseDataset):
         )
         self._warned_missing_b_mask = False
 
+        # --real_leg_snap: the B crop snaps to the nearest real leg pixel. Uses the
+        # precomputed leg-position maps in <phase>B_leg_position/ when present
+        # (fast), otherwise derives the legs from the B silhouettes on the fly.
+        # With neither the mode cannot work, so fail loudly instead of silently
+        # training on the mirrored window.
+        self.real_leg_snap = getattr(opt, "real_leg_snap", False)
+        self.dir_B_leg_position = self.dir_B + "_leg_position"
+        self.has_leg_position_B = self.real_leg_snap and os.path.isdir(self.dir_B_leg_position)
+        if self.has_leg_position_B:
+            self._check_leg_position_parameters(opt)
+            print(f"[real_leg_snap] using precomputed leg-position maps: {self.dir_B_leg_position}")
+        elif self.real_leg_snap:
+            if not self.has_mask_B:
+                raise FileNotFoundError(
+                    f"--real_leg_snap needs domain-B leg-position maps at "
+                    f"'{self.dir_B_leg_position}' or silhouettes at '{self.dir_B_mask}'. "
+                    f"Run extract_foreground_masks.py, then extract_real_leg_position_maps.py."
+                )
+            print(
+                f"[real_leg_snap] no '{self.dir_B_leg_position}'; computing legs from the "
+                f"B silhouettes on the fly (slower: run extract_real_leg_position_maps.py)."
+            )
+        self._warned_real_leg_snap_fallback = False
+
         # --joint_crop: center each A crop on a leg joint keypoint (random leg per
         # sample) instead of the part-mask centroid. Load the keypoint NPZ now and
         # resolve, for the requested joint, the segment column whose PROXIMAL
@@ -81,6 +106,28 @@ class UnalignedDataset(BaseDataset):
         if self.joint_crop:
             self._init_joint_index(opt)
         self._warned_missing_joint = False
+
+    def _check_leg_position_parameters(self, opt):
+        """The maps bake in the body radius and minimum leg-piece size: they must match the run's options."""
+        parameters_path = os.path.join(self.dir_B_leg_position, LEG_POSITION_PARAMETERS_FILENAME)
+        if not os.path.isfile(parameters_path):
+            raise FileNotFoundError(
+                f"--real_leg_snap: '{parameters_path}' is missing, so it is unknown which "
+                f"settings the leg-position maps were made with. Re-run extract_real_leg_position_maps.py."
+            )
+        with open(parameters_path) as parameters_file:
+            parameters = json.load(parameters_file)
+        expected = {
+            "body_opening_radius": getattr(opt, "real_leg_body_opening_radius", 20),
+            "minimum_piece_area": getattr(opt, "real_leg_minimum_piece_area", 300),
+        }
+        mismatched = {key: (parameters.get(key), value) for key, value in expected.items() if parameters.get(key) != value}
+        if mismatched:
+            raise ValueError(
+                f"--real_leg_snap: leg-position maps in '{self.dir_B_leg_position}' were made with "
+                f"different settings than this run (map value, run value): {mismatched}. Re-run "
+                f"extract_real_leg_position_maps.py with the run's settings, or match the run's options."
+            )
 
     # Joint -> the leg segment whose PROXIMAL endpoint coincides with that joint.
     _JOINT_CHILD_SUFFIX = {
@@ -285,7 +332,8 @@ class UnalignedDataset(BaseDataset):
         whose subject is already frame-centered, gets a centered crop so the two
         crop distributions stay comparable. With --bodypart_crop instead: the A
         crop is centered on the part mask's centroid (plus optional jitter) and
-        the same window is mirrored onto B. Either way the A mask is cropped
+        the same window is mirrored onto B (or, with --real_leg_snap, snapped to
+        the nearest real leg pixel). Either way the A mask is cropped
         identically to A, and this reuses the 'crop' preprocess with an explicit
         crop_pos so power-of-2 / tensor / normalize stay exactly as in the
         standard path.
@@ -298,7 +346,7 @@ class UnalignedDataset(BaseDataset):
             # Per-body-part mode: center the crop on the part mask's centroid
             # (plus a small optional jitter) so every crop frames the same part,
             # and mirror that exact window onto B so it lands on the same part of
-            # the (centered) real fly. No B mask is consulted in this mode.
+            # the (centered) real fly. Only --real_leg_snap consults the B mask.
             jitter = getattr(self.opt, 'bodypart_crop_jitter', 0)
             joint_center = self._joint_center_for(A_path) if self.joint_crop else None
             if self.joint_crop and joint_center is None and not self._warned_missing_joint:
@@ -315,9 +363,40 @@ class UnalignedDataset(BaseDataset):
             else:
                 crop_pos_A = compute_centroid_crop_pos(A_mask_pil, crop_size, jitter)
             a_crop_center = (crop_pos_A[0] + half, crop_pos_A[1] + half)
-            crop_pos_B = compute_mirrored_crop_pos(
-                a_crop_center, A_img.size, B_img.size, crop_size
-            )
+            crop_pos_B = None
+            if self.real_leg_snap:
+                # Snap the mirrored center onto the nearest REAL leg pixel so the
+                # real crop is centered on a leg, not background or body.
+                b_mask_path = self._b_mask_path(B_path)
+                b_leg_position_path = os.path.join(
+                    self.dir_B_leg_position,
+                    os.path.splitext(os.path.basename(B_path))[0] + ".png",
+                )
+                if self.has_leg_position_B and os.path.isfile(b_leg_position_path):
+                    crop_pos_B = compute_nearest_leg_crop_pos_from_position_map(
+                        Image.open(b_leg_position_path), a_crop_center, A_img.size, crop_size,
+                        getattr(self.opt, 'real_leg_band_start', 0.0),
+                        getattr(self.opt, 'real_leg_band_end', 1.0),
+                    )
+                elif os.path.isfile(b_mask_path):
+                    b_silhouette_pil = Image.open(b_mask_path).convert("L")
+                    crop_pos_B = compute_nearest_leg_crop_pos(
+                        b_silhouette_pil, a_crop_center, A_img.size, crop_size,
+                        getattr(self.opt, 'real_leg_body_opening_radius', 20),
+                        getattr(self.opt, 'real_leg_minimum_piece_area', 300),
+                        getattr(self.opt, 'real_leg_band_start', 0.0),
+                        getattr(self.opt, 'real_leg_band_end', 1.0),
+                    )
+                if crop_pos_B is None and not self._warned_real_leg_snap_fallback:
+                    print(
+                        f"[real_leg_snap] WARNING: no B mask or no leg pixels for some "
+                        f"frames (e.g. '{B_path}'); using the mirrored window for those."
+                    )
+                    self._warned_real_leg_snap_fallback = True
+            if crop_pos_B is None:
+                crop_pos_B = compute_mirrored_crop_pos(
+                    a_crop_center, A_img.size, B_img.size, crop_size
+                )
             B_mask_pil = None
         else:
             crop_pos_A = compute_foreground_crop_pos(
