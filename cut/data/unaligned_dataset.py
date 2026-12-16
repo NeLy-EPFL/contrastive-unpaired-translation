@@ -1,6 +1,6 @@
 import json
 import os.path
-from cut.data.base_dataset import BaseDataset, get_transform, compute_foreground_crop_pos, compute_center_crop_pos, compute_paired_crop_pos, compute_centroid_crop_pos, compute_joint_crop_pos, compute_mirrored_crop_pos, compute_nearest_leg_crop_pos, compute_nearest_leg_crop_pos_from_position_map, LEG_POSITION_PARAMETERS_FILENAME, rotate_about_center, curriculum_full_image_probability
+from cut.data.base_dataset import BaseDataset, get_transform, compute_foreground_crop_pos, compute_center_crop_pos, compute_paired_crop_pos, compute_centroid_crop_pos, compute_joint_crop_pos, compute_mirrored_crop_pos, compute_keypoint_matched_crop_pos, estimate_body_scale, compute_nearest_leg_crop_pos, compute_nearest_leg_crop_pos_from_position_map, LEG_POSITION_PARAMETERS_FILENAME, rotate_about_center, rotate_crop_window, curriculum_full_image_probability
 import numpy as np
 from cut.data.image_folder import make_dataset
 from PIL import Image
@@ -107,6 +107,13 @@ class UnalignedDataset(BaseDataset):
             self._init_joint_index(opt)
         self._warned_missing_joint = False
 
+        # --keypoint_matched_crop: A keypoints from the annotation NPZ, B keypoints
+        # from the keypoint-labeller NPZ; both as (30+, 2) arrays, NaN when unknown.
+        self.keypoint_matched_crop = getattr(opt, "keypoint_matched_crop", False)
+        if self.keypoint_matched_crop:
+            self._init_keypoint_matching(opt)
+        self._warned_keypoint_match_fallback = False
+
     def _check_leg_position_parameters(self, opt):
         """The maps bake in the body radius and minimum leg-piece size: they must match the run's options."""
         parameters_path = os.path.join(self.dir_B_leg_position, LEG_POSITION_PARAMETERS_FILENAME)
@@ -182,6 +189,62 @@ class UnalignedDataset(BaseDataset):
             f"[joint_crop] loaded {xy.shape[0]} frames from {npz_path}; joint "
             f"'{opt.joint_name}' on legs {self.joint_legs}"
         )
+
+    # Proximal joint of each annotated leg segment, in canonical joint order
+    # (ThC, CTr, FTi, TiTa); the Claw is the distal end of tarsus1.
+    _KEYPOINT_LEGS = ["lf", "lm", "lh", "rf", "rm", "rh"]
+    _KEYPOINT_SEGMENTS = ["coxa", "trochanterfemur", "tibia", "tarsus1"]
+
+    def _init_keypoint_matching(self, opt):
+        annotation_root = opt.joint_annotation_root or os.path.join(opt.dataroot, "annotations")
+        split_A = os.path.basename(self.dir_A)
+        a_path = os.path.join(annotation_root, f"{split_A}_{opt.joint_annotation_suffix}.npz")
+        if not os.path.isfile(a_path):
+            raise FileNotFoundError(f"--keypoint_matched_crop: A keypoint NPZ not found at '{a_path}'")
+        a_data = np.load(a_path, allow_pickle=False)
+        segment_to_column = {str(name): i for i, name in enumerate(a_data["segment_names"].tolist())}
+        segment_xy = a_data["xy"].astype(np.float64)  # [N, segments, 2 endpoints, 2]
+        a_keypoints = np.full((segment_xy.shape[0], 30, 2), np.nan)
+        for leg_number, leg in enumerate(self._KEYPOINT_LEGS):
+            for joint_number, segment in enumerate(self._KEYPOINT_SEGMENTS):
+                column = segment_to_column[f"{leg}_{segment}"]
+                a_keypoints[:, leg_number * 5 + joint_number] = segment_xy[:, column, 0]
+            a_keypoints[:, leg_number * 5 + 4] = segment_xy[:, segment_to_column[f"{leg}_tarsus1"], 1]
+        self._a_keypoint_row = {str(path): row for row, path in enumerate(a_data["rel_paths"].tolist())}
+        self._a_keypoints = a_keypoints
+
+        split_B = os.path.basename(self.dir_B)
+        b_path = opt.b_keypoint_labels_path or os.path.join(opt.dataroot, f"{split_B}_keypoint_labels.npz")
+        if not os.path.isfile(b_path):
+            raise FileNotFoundError(f"--keypoint_matched_crop: B keypoint labels not found at '{b_path}'")
+        b_data = np.load(b_path, allow_pickle=False)
+        coordinates = b_data["coordinates"].astype(np.float64)
+        visible = b_data["visible"].astype(bool)
+        coordinates[~visible] = np.nan
+        self._b_keypoints = {
+            os.path.splitext(os.path.basename(str(name)))[0]: coordinates[row, :30]
+            for row, name in enumerate(b_data["frame_names"].tolist())
+        }
+        unlabelled = [p for p in self.B_paths if os.path.splitext(os.path.basename(p))[0] not in self._b_keypoints]
+        if unlabelled:
+            raise ValueError(
+                f"--keypoint_matched_crop: {len(unlabelled)} B images have no labels in '{b_path}' "
+                f"(e.g. '{unlabelled[0]}')"
+            )
+        if getattr(opt, "keypoint_match_body_scale", None):
+            self._body_scale = float(opt.keypoint_match_body_scale)
+        else:
+            self._body_scale = estimate_body_scale(a_keypoints, np.stack(list(self._b_keypoints.values())))
+        print(
+            f"[keypoint_matched_crop] A keypoints for {len(self._a_keypoint_row)} frames from {a_path}; "
+            f"B labels for {len(self._b_keypoints)} frames from {b_path}; "
+            f"body scale B/A = {self._body_scale:.3f}"
+        )
+
+    def _a_keypoints_for(self, A_path):
+        relative_path = os.path.relpath(A_path, self.opt.dataroot).replace(os.sep, "/")
+        row = self._a_keypoint_row.get(relative_path)
+        return None if row is None else self._a_keypoints[row]
 
     def _joint_center_for(self, A_path):
         """Random valid leg-joint (x, y) for this A image, or None if none valid."""
@@ -272,7 +335,7 @@ class UnalignedDataset(BaseDataset):
         if foreground_active:
             # Per-body-part models crop on the part centroid every time: no
             # whole-frame curriculum (the task is one part, consistent framing).
-            if getattr(self.opt, 'bodypart_crop', False):
+            if getattr(self.opt, 'bodypart_crop', False) or self.keypoint_matched_crop:
                 return self._getitem_foreground_crop(A_path, B_path, A_img, B_img)
             fg_decay_epochs = getattr(self.opt, 'curriculum_full_image_decay_epochs', 0)
             if fg_decay_epochs <= 0:
@@ -342,7 +405,30 @@ class UnalignedDataset(BaseDataset):
         half = crop_size // 2
         A_mask_pil = Image.open(self._a_mask_path(A_path)).convert("L")
 
-        if getattr(self.opt, 'bodypart_crop', False):
+        if self.keypoint_matched_crop:
+            # A crop anywhere on the synthetic fly; B crop on the same anatomy of
+            # the labelled real frame (see compute_keypoint_matched_crop_pos).
+            crop_pos_A = compute_foreground_crop_pos(
+                A_mask_pil, crop_size, getattr(self.opt, 'foreground_periphery_power', 1.0)
+            )
+            a_crop_center = (crop_pos_A[0] + half, crop_pos_A[1] + half)
+            a_keypoints = self._a_keypoints_for(A_path)
+            b_keypoints = self._b_keypoints.get(os.path.splitext(os.path.basename(B_path))[0])
+            if a_keypoints is not None and b_keypoints is not None:
+                crop_pos_B, _ = compute_keypoint_matched_crop_pos(
+                    a_crop_center, a_keypoints, b_keypoints, B_img.size, crop_size,
+                    getattr(self.opt, 'keypoint_match_leg_distance', 30.0), self._body_scale,
+                )
+            else:
+                if not self._warned_keypoint_match_fallback:
+                    print(
+                        f"[keypoint_matched_crop] WARNING: no A keypoints for some frames "
+                        f"(e.g. '{A_path}'); using the mirrored window for those."
+                    )
+                    self._warned_keypoint_match_fallback = True
+                crop_pos_B = compute_mirrored_crop_pos(a_crop_center, A_img.size, B_img.size, crop_size)
+            B_mask_pil = None
+        elif getattr(self.opt, 'bodypart_crop', False):
             # Per-body-part mode: center the crop on the part mask's centroid
             # (plus a small optional jitter) so every crop frames the same part,
             # and mirror that exact window onto B so it lands on the same part of
@@ -444,18 +530,21 @@ class UnalignedDataset(BaseDataset):
         # pull in real surrounding pixels. Masks rotate with their image (nearest).
         rot_deg = getattr(self.opt, 'crop_rotation_deg', 0.0)
         if rot_deg > 0.0:
-            a_crop_center = (crop_pos_A[0] + half, crop_pos_A[1] + half)
-            b_crop_center = (crop_pos_B[0] + half, crop_pos_B[1] + half)
             angle_A = random.uniform(-rot_deg, rot_deg)
-            angle_B = random.uniform(-rot_deg, rot_deg)
-            A_img = rotate_about_center(A_img, angle_A, a_crop_center, method=Image.BICUBIC, fill=(0, 0, 0))
-            A_mask_pil = rotate_about_center(A_mask_pil, angle_A, a_crop_center, method=Image.NEAREST, fill=0)
-            B_img = rotate_about_center(B_img, angle_B, b_crop_center, method=Image.BICUBIC, fill=(0, 0, 0))
+            # Matched crops keep the same orientation: one angle for both.
+            angle_B = angle_A if self.keypoint_matched_crop else random.uniform(-rot_deg, rot_deg)
+            # Rotate only the window around each crop (not the whole frame); the
+            # crop position is re-expressed inside that window.
+            A_mask_pil, _ = rotate_crop_window(A_mask_pil, angle_A, crop_pos_A, crop_size, method=Image.NEAREST, fill=0)
+            A_img, crop_pos_A = rotate_crop_window(A_img, angle_A, crop_pos_A, crop_size, method=Image.BICUBIC, fill=(0, 0, 0))
             if B_mask_pil is not None:
-                B_mask_pil = rotate_about_center(B_mask_pil, angle_B, b_crop_center, method=Image.NEAREST, fill=0)
+                B_mask_pil, _ = rotate_crop_window(B_mask_pil, angle_B, crop_pos_B, crop_size, method=Image.NEAREST, fill=0)
+            B_img, crop_pos_B = rotate_crop_window(B_img, angle_B, crop_pos_B, crop_size, method=Image.BICUBIC, fill=(0, 0, 0))
 
         flip_A = (not self.opt.no_flip) and (random.random() < 0.5)
         flip_B = (not self.opt.no_flip) and (random.random() < 0.5)
+        if self.keypoint_matched_crop:
+            flip_B = flip_A  # a flip swaps left and right legs: flip both or neither
 
         crop_opt = util.copyconf(self.opt, preprocess='crop')
 

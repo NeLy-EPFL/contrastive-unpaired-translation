@@ -477,6 +477,25 @@ def rotate_about_center(img, angle_deg, center, method=Image.BICUBIC, fill=0):
     return img.rotate(angle_deg, resample=method, center=center, expand=False, fillcolor=fill)
 
 
+def rotate_crop_window(img, angle_deg, crop_pos, crop_size, method=Image.BICUBIC, fill=0):
+    """Same crop content as rotate_about_center on the whole image, at a fraction of the cost.
+
+    Cuts only the window the rotated crop can reach (half-diagonal of the crop plus
+    a small margin for the interpolation kernel) around the crop center, rotates
+    that window about its own center, and returns (window, crop_pos_in_window).
+    Rotating a 912 px frame costs ~20 ms per image; a ~190 px window ~1 ms.
+    Pixels outside the original frame are `fill`, as with the whole-image rotation.
+    """
+    half = crop_size // 2
+    radius = int(np.ceil(half * np.sqrt(2))) + 4
+    center_x, center_y = crop_pos[0] + half, crop_pos[1] + half
+    window = img.crop((center_x - radius, center_y - radius, center_x + radius, center_y + radius))
+    if fill != 0 and fill != (0, 0, 0):
+        raise ValueError("rotate_crop_window pads outside the frame with black: use fill=0")
+    window = rotate_about_center(window, angle_deg, (radius, radius), method=method, fill=fill)
+    return window, (radius - half, radius - half)
+
+
 def compute_mirrored_crop_pos(a_crop_center, a_size, b_size, crop_size):
     """Top-left crop position for B framing the SAME relative location as A.
 
@@ -498,6 +517,139 @@ def compute_mirrored_crop_pos(a_crop_center, a_size, b_size, crop_size):
     x0 = max(0, min(x0, max(0, b_width - crop_size)))
     y0 = max(0, min(y0, max(0, b_height - crop_size)))
     return (x0, y0)
+
+
+# Keypoint layout shared by the synthetic annotations and the real-frame labels:
+# 6 legs (LF, LM, LH, RF, RM, RH) x 5 joints (ThC, CTr, FTi, TiTa, Claw), then
+# optional extra points (pedicels) that the matching ignores.
+NUMBER_OF_LEGS = 6
+JOINTS_PER_LEG = 5
+THORAX_COXA_INDICES = [leg * JOINTS_PER_LEG for leg in range(NUMBER_OF_LEGS)]
+
+
+def thorax_coxa_centroid(keypoints):
+    """Mean (x, y) of the known thorax-coxa joints, or None if none is known."""
+    points = np.asarray(keypoints, dtype=np.float64)[THORAX_COXA_INDICES]
+    points = points[np.all(np.isfinite(points), axis=1)]
+    return points.mean(axis=0) if len(points) else None
+
+
+def estimate_body_scale(a_keypoints_all, b_keypoints_all):
+    """Domain-B / domain-A body size, as one constant over all frames.
+
+    Body size is the front-to-hind thorax-coxa distance (mean of the left and right
+    sides) -- the body-length axis, fixed on the fly. Using the median over every
+    frame of each domain keeps per-frame labelling noise out of the scale.
+    """
+    def front_to_hind_distances(keypoints_all):
+        keypoints_all = np.asarray(keypoints_all, dtype=np.float64)
+        distances = []
+        for front, hind in [(0, 2), (3, 5)]:  # LF-LH and RF-RH thorax-coxa joints
+            difference = (keypoints_all[:, hind * JOINTS_PER_LEG]
+                          - keypoints_all[:, front * JOINTS_PER_LEG])
+            distances.append(np.linalg.norm(difference, axis=1))
+        distances = np.concatenate(distances)
+        return distances[np.isfinite(distances)]
+
+    a_distances = front_to_hind_distances(a_keypoints_all)
+    b_distances = front_to_hind_distances(b_keypoints_all)
+    if len(a_distances) == 0 or len(b_distances) == 0:
+        return 1.0
+    return float(np.median(b_distances) / np.median(a_distances))
+
+
+def match_crop_center_by_keypoints(a_crop_center, a_keypoints, b_keypoints,
+                                   leg_distance_threshold=30.0, body_scale=1.0):
+    """Map a domain-A crop center onto the same anatomy in a labelled domain-B frame.
+
+    a_keypoints / b_keypoints are (K, 2) arrays of (x, y) pixel positions in the
+    shared layout above, NaN where unknown or not visible. body_scale is the B/A
+    body size (estimate_body_scale).
+
+    * Leg crop: if the A center lies within leg_distance_threshold pixels of a leg
+      segment (two consecutive joints of one leg, known in both frames), it is
+      expressed in that segment's own frame -- the fraction along the segment plus
+      the offset along and across it -- and rebuilt on the same segment in B, with
+      offsets scaled by body_scale. Same leg, same segment, same place on it.
+    * Body crop: otherwise the center keeps its offset from the thorax-coxa
+      centroid, scaled by body_scale. The thorax-coxa joints are fixed on the body
+      and both flies are aligned, so head, wings and abdomen sit at the same place
+      relative to that centroid; only the shift is taken from the frame pair
+      (averaging six joints), never a per-pair scale or rotation, which six
+      closely spaced, noisily labelled points cannot pin down.
+
+    Returns (b_center_xy, description) where description is e.g. "LF tibia 0.40"
+    or "body".
+    """
+    a_keypoints = np.asarray(a_keypoints, dtype=np.float64)
+    b_keypoints = np.asarray(b_keypoints, dtype=np.float64)
+    a_center = np.asarray(a_crop_center, dtype=np.float64)
+
+    best = None  # (distance, leg, segment, fraction, along_offset, across_offset)
+    for leg in range(NUMBER_OF_LEGS):
+        for segment in range(JOINTS_PER_LEG - 1):
+            proximal_index = leg * JOINTS_PER_LEG + segment
+            distal_index = proximal_index + 1
+            points = a_keypoints[[proximal_index, distal_index]]
+            matched = b_keypoints[[proximal_index, distal_index]]
+            if not (np.all(np.isfinite(points)) and np.all(np.isfinite(matched))):
+                continue
+            proximal, distal = points
+            direction = distal - proximal
+            length = np.linalg.norm(direction)
+            if length < 1e-6:
+                continue
+            unit_along = direction / length
+            unit_across = np.array([-unit_along[1], unit_along[0]])
+            relative = a_center - proximal
+            fraction = float(np.clip(relative @ unit_along / length, 0.0, 1.0))
+            foot = proximal + fraction * direction
+            distance = float(np.linalg.norm(a_center - foot))
+            if best is None or distance < best[0]:
+                best = (
+                    distance, leg, segment, fraction,
+                    float((a_center - foot) @ unit_along),
+                    float((a_center - foot) @ unit_across),
+                )
+
+    if best is not None and best[0] <= leg_distance_threshold:
+        _, leg, segment, fraction, along_offset, across_offset = best
+        proximal_index = leg * JOINTS_PER_LEG + segment
+        b_proximal = b_keypoints[proximal_index]
+        b_direction = b_keypoints[proximal_index + 1] - b_proximal
+        b_length = max(np.linalg.norm(b_direction), 1e-6)
+        b_unit_along = b_direction / b_length
+        b_unit_across = np.array([-b_unit_along[1], b_unit_along[0]])
+        b_center = (
+            b_proximal + fraction * b_direction
+            + body_scale * (along_offset * b_unit_along + across_offset * b_unit_across)
+        )
+        leg_names = ["LF", "LM", "LH", "RF", "RM", "RH"]
+        segment_names = ["coxa", "femur", "tibia", "tarsus"]
+        return b_center, f"{leg_names[leg]} {segment_names[segment]} {fraction:.2f}"
+
+    a_centroid = thorax_coxa_centroid(a_keypoints)
+    b_centroid = thorax_coxa_centroid(b_keypoints)
+    if a_centroid is None or b_centroid is None:
+        return a_center, "body (no thorax-coxa joints: unmoved)"
+    return b_centroid + body_scale * (a_center - a_centroid), "body"
+
+
+def compute_keypoint_matched_crop_pos(a_crop_center, a_keypoints, b_keypoints, b_size,
+                                      crop_size, leg_distance_threshold=30.0, body_scale=1.0):
+    """Top-left B crop position framing the same anatomy as the A crop (see
+    match_crop_center_by_keypoints). Clamped to stay in bounds. Returns
+    ((x0, y0), description)."""
+    b_center, description = match_crop_center_by_keypoints(
+        a_crop_center, a_keypoints, b_keypoints, leg_distance_threshold, body_scale
+    )
+    b_width, b_height = b_size
+    half = crop_size // 2
+    x0 = int(round(b_center[0] - half))
+    y0 = int(round(b_center[1] - half))
+    x0 = max(0, min(x0, max(0, b_width - crop_size)))
+    y0 = max(0, min(y0, max(0, b_height - crop_size)))
+    return (x0, y0), description
 
 
 def split_body_and_legs(silhouette_pil, body_opening_radius, minimum_piece_area=300):
